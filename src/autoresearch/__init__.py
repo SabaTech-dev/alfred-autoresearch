@@ -19,7 +19,7 @@ Usage:
     ar.log("Baseline measurement")  # Log result
 """
 
-__version__ = "1.2.0"
+__version__ = "1.4.0"
 __author__ = "Jose Manuel Sabarís García"
 
 from autoresearch.budget import Budget, BudgetExhaustedError

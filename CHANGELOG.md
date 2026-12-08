@@ -3,7 +3,7 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/),
 versionado [SemVer](https://semver.org/lang/es/).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-08
 
 ### Añadido (mejoras del deepresearch 08-dic-2026)
 
