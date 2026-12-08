@@ -184,11 +184,23 @@ def run(command: str, timeout: int, agent: str | None, as_json: bool, cwd: str) 
     help="Run status (default: keep if passed)",
 )
 @click.option("--idea", "-i", default="", help="Idea for future (only with discard)")
+@click.option(
+    "--learning",
+    "-l",
+    default="",
+    help="Lesson learned (recorded in the separate learnings log)",
+)
 @click.option("--agent", "-a", default=None, help="Agent id isolating this run's pending state")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable JSON output")
 @click.option("--cwd", "-C", type=click.Path(exists=True), default=".", help="Working directory")
 def log(
-    description: str, status: str | None, idea: str, agent: str | None, as_json: bool, cwd: str
+    description: str,
+    status: str | None,
+    idea: str,
+    learning: str,
+    agent: str | None,
+    as_json: bool,
+    cwd: str,
 ) -> None:
     """Log the pending run result."""
     ar = AutoResearch(cwd=Path(cwd), agent=agent)
@@ -206,6 +218,9 @@ def log(
         logged = ar.discard_with_idea(description or "Discarded", idea)
     else:
         logged = ar.log(description=description, status=status)
+
+    if learning:
+        ar.add_learning(learning)
 
     if as_json:
         click.echo(json.dumps(logged.to_dict()))
@@ -273,11 +288,39 @@ def status(cwd: str, as_json: bool) -> None:
 
 
 @main.command()
+@click.option(
+    "--next",
+    "pop_next",
+    is_flag=True,
+    help="Pop the oldest idea as the suggested hypothesis for the next run",
+)
 @click.option("--cwd", "-C", type=click.Path(exists=True), default=".", help="Working directory")
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable JSON output")
-def ideas(cwd: str, as_json: bool) -> None:
+def ideas(pop_next: bool, cwd: str, as_json: bool) -> None:
     """Show the ideas backlog (lessons from discarded experiments)."""
     ar = AutoResearch(cwd=Path(cwd))
+
+    if pop_next:
+        idea = ar.pop_idea()
+        remaining = ar._count_ideas()
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {
+                        "idea": idea,
+                        "suggested_hypothesis": f"Try: {idea}" if idea else None,
+                        "remaining": remaining,
+                    }
+                )
+            )
+            return
+        if idea is None:
+            console.print("[dim]Backlog empty. Discard an experiment with --idea to grow it.[/dim]")
+            return
+        console.print(f"[yellow]→[/yellow] Next hypothesis: {idea}")
+        console.print(f"  [dim]{remaining} idea(s) remaining in the backlog[/dim]")
+        return
+
     ideas_path = ar.cwd / ar.IDEAS_FILE
     entries = []
     if ideas_path.exists():
@@ -301,6 +344,61 @@ def ideas(cwd: str, as_json: bool) -> None:
     )
     for i, idea in enumerate(entries, 1):
         console.print(f"  [yellow]{i}.[/yellow] {idea}")
+
+
+@main.command()
+@click.option("--cwd", "-C", type=click.Path(exists=True), default=".", help="Working directory")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable JSON output")
+def cycle(cwd: str, as_json: bool) -> None:
+    """Group runs into explicit PDCA cycles (one cycle per segment)."""
+    from autoresearch.core.confidence import describe_confidence
+
+    ar = AutoResearch(cwd=Path(cwd))
+    cycles = ar.cycle_summary()
+
+    if as_json:
+        click.echo(json.dumps({"cycles": cycles, "count": len(cycles)}))
+        return
+
+    if not cycles:
+        console.print("[dim]No cycles yet. Run some experiments first.[/dim]")
+        return
+
+    for c in cycles:
+        name = c["plan"]["name"] or "experiment"
+        console.print(
+            f"[bold]Cycle {c['cycle']}[/bold] — Plan: {name} "
+            f"({c['plan']['metric']}, {c['plan']['direction']} is better)"
+        )
+        console.print(f"  Do: {c['runs']} runs ({c['keeps']} keeps, {c['discards']} discards)")
+        console.print(f"  Check: {describe_confidence(c['confidence'])}")
+        best_part = (
+            f"best {c['best_metric']:.2f} vs baseline {c['baseline_metric']:.2f}"
+            if c["best_metric"] is not None
+            else "no kept improvement"
+        )
+        console.print(f"  Act: {c['act']} ({best_part})")
+
+
+@main.command()
+@click.option("--cwd", "-C", type=click.Path(exists=True), default=".", help="Working directory")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable JSON output")
+def learnings(cwd: str, as_json: bool) -> None:
+    """Show the learnings log (lessons learned, distinct from ideas)."""
+    ar = AutoResearch(cwd=Path(cwd))
+    entries = ar.list_learnings()
+
+    if as_json:
+        click.echo(json.dumps({"learnings": entries, "count": len(entries)}))
+        return
+
+    if not entries:
+        console.print("[dim]No learnings yet. Record one with 'log --learning \"lesson\"'.[/dim]")
+        return
+
+    console.print(Panel(f"{len(entries)} learning(s)", title="Learnings", border_style="green"))
+    for i, learning in enumerate(entries, 1):
+        console.print(f"  [green]{i}.[/green] {learning}")
 
 
 @main.command()
