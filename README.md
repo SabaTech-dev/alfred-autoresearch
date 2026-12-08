@@ -1,7 +1,7 @@
 # AutoResearch SDK
 
-[![PyPI version](https://img.shields.io/pypi/v/autoresearch.svg)](https://pypi.org/project/autoresearch/)
-[![Python](https://img.shields.io/pypi/pyversions/autoresearch.svg)](https://pypi.org/project/autoresearch/)
+[![PyPI version](https://img.shields.io/pypi/v/alfred-autoresearch.svg)](https://pypi.org/project/alfred-autoresearch/)
+[![Python](https://img.shields.io/pypi/pyversions/alfred-autoresearch.svg)](https://pypi.org/project/alfred-autoresearch/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 **Standalone Python SDK for autonomous experiment loops.**
