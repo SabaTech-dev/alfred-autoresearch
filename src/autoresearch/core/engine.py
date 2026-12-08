@@ -5,6 +5,8 @@ from __future__ import annotations
 import fcntl
 import json
 import subprocess
+import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -15,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from autoresearch.runners import Runner
 
+from autoresearch.budget import Budget, BudgetExhaustedError
 from autoresearch.core.confidence import compute_confidence, describe_confidence
 from autoresearch.core.metrics import parse_metric_lines
 
@@ -136,6 +139,7 @@ class AutoResearch:
     DEFAULT_TIMEOUT = 600  # seconds
     RESULTS_LOG = "autoresearch.results.jsonl"
     IDEAS_FILE = "autoresearch.ideas.md"
+    LEARNINGS_FILE = "autoresearch.learnings.md"
     SESSION_DOC = "autoresearch.md"
     CHECKPOINT_FILE = "autoresearch.checkpoint.json"
     LOCK_FILE = ".autoresearch.lock"
@@ -154,6 +158,8 @@ class AutoResearch:
         files_in_scope: list[str] | None = None,
         off_limits: list[str] | None = None,
         constraints: list[str] | None = None,
+        budget: Budget | None = None,
+        api_calls_used: Callable[[], int] | None = None,
     ):
         self._cwd = Path(cwd) if cwd else Path.cwd()
         self._config = ExperimentConfig(
@@ -168,6 +174,9 @@ class AutoResearch:
         )
         self._timeout = timeout
         self._agent = agent
+        self._budget = budget
+        self._api_calls_used = api_calls_used
+        self._started_at: float | None = None
         from autoresearch.runners import SubprocessRunner
 
         self._runner: Runner = runner if runner is not None else SubprocessRunner()
@@ -180,9 +189,15 @@ class AutoResearch:
         self._best_metric: float | None = None
         self._confidence: float | None = None
         self._initialized = False
+        self._ideas_popped = 0
 
         # Load existing state if any
         self._load_state()
+
+        # A budget applied directly to a resumed experiment starts its wall
+        # clock now unless persisted state already carried one.
+        if self._budget is not None and self._started_at is None:
+            self._started_at = time.time()
 
     # --- Properties ---
 
@@ -230,6 +245,42 @@ class AutoResearch:
     def has_pending(self) -> bool:
         return self._pending is not None
 
+    @property
+    def budget(self) -> Budget | None:
+        return self._budget
+
+    def budget_status(self) -> dict[str, Any]:
+        """Snapshot of the budget guard state for status/CLI consumption."""
+        budget = self._budget
+        configured = budget is not None
+        elapsed: float | None = None
+        if configured and self._started_at is not None:
+            elapsed = time.time() - self._started_at
+        exhausted = False
+        exhausted_reason: str | None = None
+        if configured:
+            try:
+                self._check_budget()
+            except BudgetExhaustedError as e:
+                exhausted = True
+                exhausted_reason = e.reason
+        api_used = (
+            self._api_calls_used()
+            if self._api_calls_used
+            else self._current_run_index + (1 if self._pending else 0)
+        )
+        return {
+            "configured": configured,
+            "max_iterations": budget.max_iterations if budget else None,
+            "max_wall_clock_seconds": budget.max_wall_clock_seconds if budget else None,
+            "max_api_calls": budget.max_api_calls if budget else None,
+            "iterations_used": self._current_run_index,
+            "wall_clock_elapsed_seconds": elapsed,
+            "api_calls_used": api_used,
+            "exhausted": exhausted,
+            "exhausted_reason": exhausted_reason,
+        }
+
     # --- Core Methods ---
 
     def init(self, reset: bool = False) -> None:
@@ -239,9 +290,10 @@ class AutoResearch:
         Args:
             reset: If True, start completely fresh. If False, continue existing.
         """
+        next_segment = self._current_segment + 1 if self._total_runs > 0 else 0
         if reset:
             self._runs.clear()
-            self._current_segment = 0
+            self._current_segment = next_segment
             self._current_run_index = 0
             self._total_runs = 0
             self._baseline_metric = None
@@ -249,12 +301,20 @@ class AutoResearch:
             self._confidence = None
             self._pending = None
             self._initialized = False
+            self._started_at = None
+            self._ideas_popped = 0
 
         if self._initialized and not reset:
             raise ValueError("Already initialized. Use reset=True to start fresh.")
 
-        # Write config entry
-        self._append_results(self._config.to_dict())
+        # Write config entry; a configured budget is persisted additively so
+        # resumed processes keep enforcing it (stateless CLI invocations).
+        entry = self._config.to_dict()
+        if self._budget is not None:
+            self._started_at = time.time()
+            entry["budget"] = self._budget.to_dict()
+            entry["started_at"] = self._started_at
+        self._append_results(entry)
         self._initialized = True
         from autoresearch.registry import register
 
@@ -288,6 +348,9 @@ class AutoResearch:
             raise RuntimeError("Not initialized. Call init() first.")
         if self._pending is not None:
             raise RuntimeError("Pending run exists. Call log() first.")
+
+        # Circuit breaker: a new run must not start once the budget is gone.
+        self._check_budget()
 
         timeout = timeout or self._timeout
         result = self._runner.execute(command, timeout=timeout, cwd=self._cwd, env=env)
@@ -439,6 +502,138 @@ class AutoResearch:
         self._append_idea(idea)
         return self.log(description=description, status="discard")
 
+    def add_learning(self, learning: str) -> None:
+        """
+        Record a lesson learned in autoresearch.learnings.md.
+
+        Learnings are outcomes ("what worked"), distinct from ideas ("what
+        to try next") which live in the ideas backlog. Exact duplicates
+        are skipped.
+
+        Args:
+            learning: The lesson learned.
+        """
+        learning = learning.strip()
+        if not learning:
+            return
+        path = self._cwd / self.LEARNINGS_FILE
+        existing = path.read_text() if path.exists() else ""
+        if learning in existing:
+            return
+        with open(path, "a") as f:
+            f.write(f"- {learning}\n")
+
+    def list_learnings(self) -> list[str]:
+        """Return the learnings log entries, oldest first."""
+        path = self._cwd / self.LEARNINGS_FILE
+        if not path.exists():
+            return []
+        return [
+            line.strip()[2:]
+            for line in path.read_text().splitlines()
+            if line.strip().startswith("- ")
+        ]
+
+    def pop_idea(self) -> str | None:
+        """
+        Pop the oldest idea from the backlog (closes discard → retry).
+
+        The popped idea is the suggested hypothesis for the next run; the
+        pop count feeds the kaizen idea→keep conversion rate.
+
+        Returns:
+            The idea text, or None when the backlog is empty.
+        """
+        path = self._cwd / self.IDEAS_FILE
+        idea: str | None = None
+        with self._locked():
+            if not path.exists():
+                return None
+            lines = path.read_text().splitlines()
+            index = next((i for i, line in enumerate(lines) if line.strip().startswith("- ")), None)
+            if index is None:
+                return None
+            idea = lines[index].strip()[2:].strip()
+            remaining = lines[:index] + lines[index + 1 :]
+            path.write_text("\n".join(remaining) + ("\n" if remaining else ""))
+        self._ideas_popped += 1
+        self._update_checkpoint()
+        return idea
+
+    def cycle_summary(self) -> list[dict[str, Any]]:
+        """
+        Group runs into explicit PDCA cycles: one cycle per segment.
+
+        Plan = experiment config, Do = runs in the segment, Check =
+        confidence (MAD noise floor), Act = keep/discard verdict.
+        """
+        cycles: list[dict[str, Any]] = []
+        for segment in sorted({r.segment for r in self._runs}):
+            segment_runs = [r for r in self._runs if r.segment == segment]
+            keeps = [r for r in segment_runs if r.status == RunStatus.KEEP]
+            improvement_keeps = [r for r in keeps if not r.baseline]
+            discards = [r for r in segment_runs if r.status == RunStatus.DISCARD]
+            confidence = compute_confidence(
+                [{"metric": r.metric, "status": r.status.value} for r in segment_runs],
+                self._config.best_direction.value,
+            )
+            baseline_metric = segment_runs[0].metric
+            best_metric = self._best_keep_metric(segment_runs)
+            delta = self._delta_vs_baseline(baseline_metric, best_metric)
+            cycles.append(
+                {
+                    "cycle": segment,
+                    "plan": {
+                        "name": self._config.name,
+                        "metric": self._config.metric_name,
+                        "direction": self._config.best_direction.value,
+                    },
+                    "runs": len(segment_runs),
+                    "keeps": len(keeps),
+                    "keeps_improvement": len(improvement_keeps),
+                    "discards": len(discards),
+                    "baseline_metric": baseline_metric,
+                    "best_metric": best_metric,
+                    "delta": delta,
+                    "confidence": confidence,
+                    "act": "kept-improvement" if improvement_keeps else "no-improvement",
+                }
+            )
+        return cycles
+
+    def get_kaizen(self) -> dict[str, Any]:
+        """
+        Kaizen scorecard: Δ best per segment plus the idea→keep rate.
+
+        keeps_total counts improvement keeps (baseline runs excluded);
+        ideas_to_keeps_rate relates converted ideas to improvement keeps.
+        """
+        cycles = self.cycle_summary()
+        keeps_total = sum(c["keeps_improvement"] for c in cycles)
+        total_runs = len(self._runs)
+        popped = self._ideas_popped
+        return {
+            "segments": [
+                {
+                    "segment": c["cycle"],
+                    "runs": c["runs"],
+                    "keeps": c["keeps"],
+                    "discards": c["discards"],
+                    "baseline_metric": c["baseline_metric"],
+                    "best_metric": c["best_metric"],
+                    "delta": c["delta"],
+                    "confidence": c["confidence"],
+                }
+                for c in cycles
+            ],
+            "keeps_total": keeps_total,
+            "total_runs": total_runs,
+            "keep_rate": (keeps_total / total_runs) if total_runs else None,
+            "ideas_popped": popped,
+            "ideas_backlog": self._count_ideas(),
+            "ideas_to_keeps_rate": (keeps_total / popped) if popped else None,
+        }
+
     def reset(self) -> None:
         """Reset to a fresh experiment."""
         self.init(reset=True)
@@ -475,10 +670,45 @@ class AutoResearch:
             "confidence": self._confidence,
             "has_pending": self._pending is not None,
             "initialized": self._initialized,
+            "budget": self.budget_status(),
+            "kaizen": self.get_kaizen(),
             "last_run": self._runs[-1].to_dict() if self._runs else None,
         }
 
     # --- Internal ---
+
+    def _check_budget(self) -> None:
+        """Circuit breaker: refuse a new run when the budget is exhausted.
+
+        The guard fires before executing a run; logging the last pending
+        result stays allowed so no data is lost. Limits are checked in a
+        fixed order (iterations, wall clock, API calls) so combined budgets
+        report the first limit hit.
+        """
+        budget = self._budget
+        if budget is None:
+            return
+        if budget.max_iterations is not None and self._current_run_index >= budget.max_iterations:
+            raise BudgetExhaustedError(
+                "max_iterations",
+                f"Budget exhausted: max_iterations={budget.max_iterations} reached "
+                f"({self._current_run_index} runs in current segment).",
+            )
+        if budget.max_wall_clock_seconds is not None and self._started_at is not None:
+            elapsed = time.time() - self._started_at
+            if elapsed >= budget.max_wall_clock_seconds:
+                raise BudgetExhaustedError(
+                    "wall_clock",
+                    f"Budget exhausted: wall clock {elapsed:.0f}s >= "
+                    f"max_wall_clock_seconds={budget.max_wall_clock_seconds}.",
+                )
+        if budget.max_api_calls is not None:
+            used = self._api_calls_used() if self._api_calls_used else self._current_run_index
+            if used >= budget.max_api_calls:
+                raise BudgetExhaustedError(
+                    "api_calls",
+                    f"Budget exhausted: {used} API calls >= max_api_calls={budget.max_api_calls}.",
+                )
 
     @contextmanager
     def _locked(self):
@@ -503,6 +733,30 @@ class AutoResearch:
 
     def _is_better(self, current: float, best: float) -> bool:
         return current < best if self._config.best_direction == Direction.LOWER else current > best
+
+    def _best_keep_metric(self, runs: list[Run]) -> float | None:
+        """Best kept metric among runs (>0 guard, direction-aware)."""
+        best: float | None = None
+        for r in runs:
+            if r.status != RunStatus.KEEP or r.metric <= 0:
+                continue
+            if best is None or self._is_better(r.metric, best):
+                best = r.metric
+        return best
+
+    def _delta_vs_baseline(self, baseline: float, best: float | None) -> float | None:
+        """Improvement delta, positive means better in the configured direction."""
+        if best is None:
+            return None
+        if self._config.best_direction == Direction.LOWER:
+            return baseline - best
+        return best - baseline
+
+    def _count_ideas(self) -> int:
+        path = self._cwd / self.IDEAS_FILE
+        if not path.exists():
+            return 0
+        return sum(1 for line in path.read_text().splitlines() if line.strip().startswith("- "))
 
     def _compute_confidence(self) -> float | None:
         confidence_runs = [
@@ -575,6 +829,20 @@ class AutoResearch:
         for r in self._runs:
             metric = f"{r.metric:.2f}" if isinstance(r.metric, (int, float)) else r.metric
             lines.append(f"- #{r.run} {r.status.value} {metric} {r.commit} — {r.description}")
+
+        lines.append("")
+        lines.append("## Cycles (PDCA)")
+        for c in self.cycle_summary():
+            best_part = (
+                f"best {c['best_metric']:.2f} vs baseline {c['baseline_metric']:.2f}"
+                if c["best_metric"] is not None
+                else "no kept improvement"
+            )
+            lines.append(
+                f"- Cycle {c['cycle']}: {c['runs']} runs | "
+                f"Check: {describe_confidence(c['confidence'])} | "
+                f"Act: {c['act']} ({best_part})"
+            )
         return "\n".join(lines) + "\n"
 
     def _update_checkpoint(self) -> None:
@@ -589,10 +857,20 @@ class AutoResearch:
             "baseline_metric": self._baseline_metric,
             "best_metric": self._best_metric,
             "confidence": self._confidence,
+            "ideas_popped": self._ideas_popped,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         with open(path, "w") as f:
             json.dump(checkpoint, f, indent=2)
+
+    def _load_kaizen_state(self) -> None:
+        """Restore the kaizen idea-pop counter from the checkpoint (additive)."""
+        path = self._cwd / self.CHECKPOINT_FILE
+        try:
+            data = json.loads(path.read_text())
+            self._ideas_popped = int(data.get("ideas_popped", 0))
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            self._ideas_popped = 0
 
     def _persist_pending(self, run: Run) -> None:
         path = self._pending_path()
@@ -611,6 +889,7 @@ class AutoResearch:
         if not results_path.exists():
             return
 
+        loaded_segment = 0
         with open(results_path) as f:
             for line in f:
                 line = line.strip()
@@ -621,6 +900,10 @@ class AutoResearch:
                 except json.JSONDecodeError:
                     continue
 
+                # PDCA cycle boundary: every config entry that follows runs
+                # starts a new segment. Segments are recomputed from config
+                # positions at load time (the stored per-run value predates
+                # explicit cycles and can be stale after a reset).
                 if entry.get("type") == "config":
                     # Restore config from the file regardless of whether a
                     # name was persisted: unnamed experiments must resume
@@ -638,8 +921,16 @@ class AutoResearch:
                         off_limits=self._config.off_limits,
                         constraints=self._config.constraints,
                     )
+                    # Budget fields are additive: entries without them keep
+                    # whatever the constructor provided.
+                    loaded_budget = Budget.from_dict(entry.get("budget"))
+                    if loaded_budget is not None:
+                        self._budget = loaded_budget
+                    if "started_at" in entry:
+                        self._started_at = entry["started_at"]
                     if self._total_runs > 0:
-                        self._current_segment += 1
+                        loaded_segment += 1
+                    self._current_segment = loaded_segment
                     self._current_run_index = 0
                     self._baseline_metric = None
                     self._best_metric = None
@@ -664,7 +955,7 @@ class AutoResearch:
                     baseline=is_baseline,
                     description=entry.get("description", ""),
                     timestamp=entry.get("timestamp", 0),
-                    segment=entry.get("segment", self._current_segment),
+                    segment=loaded_segment,
                     confidence=entry.get("confidence"),
                     agent=entry.get("agent"),
                 )
@@ -684,6 +975,7 @@ class AutoResearch:
                     self._best_metric = run.metric
 
             self._confidence = self._compute_confidence()
+        self._load_kaizen_state()
         # Load pending run if exists
         self._load_pending()
 
