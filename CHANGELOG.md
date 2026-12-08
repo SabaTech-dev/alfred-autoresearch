@@ -3,6 +3,56 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/),
 versionado [SemVer](https://semver.org/lang/es/).
 
+## [Unreleased]
+
+### Añadido (mejoras del deepresearch 08-dic-2026)
+
+- **Budget guard por experimento (QW3)**: caps de wall-clock, iteraciones y
+  llamadas API por segmento (`Budget` + `BudgetExhaustedError`). Al agotar el
+  presupuesto el loop se detiene con estado explícito `budget_exhausted`
+  (circuit breaker), nunca con una excepción cruda; loguear el último run
+  pendiente sigue permitido. CLI: `init --max-iterations`, `--budget-wall-clock`,
+  `--budget-api-calls`; `run` reporta la parada como JSON con exit 0;
+  `status --json` expone el bloque `budget`. El presupuesto persiste de forma
+  aditiva en la entrada config del JSONL (campos `budget` y `started_at` solo
+  cuando hay presupuesto), así que invocaciones CLI sin estado lo siguen
+  aplicando. *Migration note*: entradas config sin esos campos siguen cargando
+  igual (sin presupuesto).
+- **Wrapper endurecido `templates/autoresearch.sh` (E1)**: plantilla ejecutable
+  versionada con `set -euo pipefail`, lock exclusivo (fail-fast), verificación
+  de líneas `METRIC name=value` en stdout, timeout por iteración (exit 124) y
+  bucle con presupuesto (`--max-iterations`, `--wall-clock`, `--json`). Elimina
+  la clase de fallo «INFRA declara un script que no existe».
+- **Ciclo PDCA explícito (E2/P2)**: comando `autoresearch cycle` agrupa los
+  runs en ciclos Plan/Do/Check/Act (un ciclo por segmento); `report` añade la
+  sección «Cycles (PDCA)». Corrección asociada: los segmentos se recalculan en
+  carga desde las posiciones de las entradas config (el campo `segment`
+  guardado quedaba congelado tras un reset y ya no se usa para agrupar).
+- **`ideas --next` (P2)**: saca (pop) la idea más antigua del backlog y la
+  sugiere como hipótesis del siguiente run; cierra el loop
+  descartar→aprender→reintentar.
+- **Learnings log separado (P2)**: `log --learning "lección"` escribe en
+  `autoresearch.learnings.md` (con dedup) y el comando `learnings` lo lista.
+  Idea (a probar) ≠ lección (aprendida). *Migration note*: fichero nuevo, no
+  afecta al JSONL ni al backlog del plugin.
+- **Kaizen scorecard (P2)**: bloque aditivo `kaizen` en `status --json` con Δ
+  best por segmento (ajustado a dirección), tasa de keeps (excluye baseline),
+  ideas en backlog/popped y tasa ideas→keeps. El contador de ideas popped viaja
+  en el checkpoint del engine (campo aditivo `ideas_popped`).
+
+### Higiene
+
+- `.gitignore` explícito para artefactos de campaña (`autoresearch.md`,
+  `autoresearch.lock`, `autoresearch.learnings.md`, `.autoresearch-wrapper.lock`).
+- README: sección del wrapper, flags de budget, comandos PDCA/kaizen y decisión
+  E4 documentada (SDK como loop operativo recomendado vs plugin OpenClaw).
+
+### Restricción mantenida
+
+- El schema JSONL NO cambia (solo aditivo): ciclos derivados, kaizen en el
+  checkpoint propio del engine, budget en campos opcionales de la entrada
+  config. Compatible con el JSONL vivo del plugin OpenClaw.
+
 ## [1.3.0] — 2026-11-10
 
 ### Añadido (quickwins P1 del roadmap — card 3b4075eb)

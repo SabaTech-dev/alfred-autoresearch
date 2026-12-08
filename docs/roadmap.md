@@ -102,22 +102,39 @@ Objetivo: que N agentes compartan experimento sin pisarse (hoy: P-1).
    `no-metric` explícito en vez de 0.0 silencioso. AC: test distingue crash de
    sin-métrica.
 
-### P2 — Ciclos PDCA/Kaizen integrados
+### P2 — Ciclos PDCA/Kaizen integrados (ENTREGADOS 08-dic-2026, rama feat/budget-guards-and-pdca-cycle)
 
-1. **Ciclo explícito**: comando `autoresearch cycle --plan "..."` que agrupa
-   runs bajo un ciclo P/D/C/A etiquetado (el `segment` actual es el embrión).
-   AC: report agrupa por ciclo con veredicto Check (confidence) y Act (keep/discard).
+1. **Ciclo explícito**: comando `autoresearch cycle` que agrupa
+   runs bajo un ciclo P/D/C/A etiquetado (un ciclo por segmento, derivado de
+   las posiciones de las entradas config).
+   AC: report agrupa por ciclo con veredicto Check (confidence) y Act (keep/discard). — **Hecho** (tests/test_cycle.py)
 2. **Kaizen: consumo del backlog**: `autoresearch ideas --next` saca (pop) la
    idea más antigua y la convierte en hipótesis sugerida para el siguiente
    experimento (cierra el loop descartar→aprender→reintentar).
-   AC: flujo discard→ideas--next→run→keep pasa end-to-end en test.
+   AC: flujo discard→ideas--next→run→keep pasa end-to-end en test. — **Hecho** (TestDiscardToKeepLoop)
 3. **Learnings log separado**: distinguir "idea a probar" de "lección aprendida"
-   (hoy el backlog del plugin mezcla ambas). Schema: `autoresearch.learnings.md`.
+   (hoy el backlog del plugin mezcla ambas). Schema: `autoresearch.learnings.md`. — **Hecho** (`log --learning` + comando `learnings`)
 4. **Kaizen scorecard**: métrica de mejora continua = Δ best por segmento +
-   tasa de ideas convertidas en keeps. AC: `status --json` expone `kaizen` block.
+   tasa de ideas convertidas en keeps. AC: `status --json` expone `kaizen` block. — **Hecho**
 5. **Integración self-improvement Alfred**: adaptador que exporta un ciclo
    cerrado al formato de `iteration-complete` (SESSION-STATE/daily). AC: un ciclo
-   completo genera el bloque de daily-note automáticamente.
+   completo genera el bloque de daily-note automáticamente. — **Pendiente** (fuera de alcance de esta iteración)
+
+### P2b — Budget guard (QW3 del deepresearch 08-dic, ENTREGADO)
+
+Presupuesto por experimento: cap de wall-clock, cap de iteraciones y cap de
+llamadas API (contador inyectado o estimado por runs), con circuit breaker
+explícito (`budget_exhausted`, nunca excepción cruda). CLI:
+`init --max-iterations/--budget-wall-clock/--budget-api-calls`, bloque `budget`
+en `status --json`. Ver CHANGELOG [Unreleased].
+
+### P2c — Integración workboard (E3) — OMITIDA
+
+El contrato CLI del workboard de la flota (`openclaw workboard`) solo expone
+create/list/show/move/dispatch: los verbos que E3 necesita (runs como
+comments, keep/discard como proof) son tools MCP sin equivalente CLI, por lo
+que el adaptador standalone se omitió por contrato ambiguo. Reevaluar si el
+gateway publica esos verbos por CLI.
 
 ### Restricciones vigentes
 

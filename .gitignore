@@ -14,7 +14,12 @@ htmlcov/
 autoresearch.results.jsonl
 autoresearch.checkpoint.json
 autoresearch.ideas.md
+autoresearch.learnings.md
 .autoresearch.pending.json
+.autoresearch-wrapper.lock
+# Campaign artifacts (experiment session doc + plugin lock) — local only
+autoresearch.md
+autoresearch.lock
 .DS_Store
 *.swp
 *.swo
