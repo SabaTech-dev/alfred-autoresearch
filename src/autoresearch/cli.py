@@ -37,19 +37,57 @@ def main() -> None:
 )
 @click.option("--unit", "-u", default="", help="Metric unit (ms, s, bytes, etc.)")
 @click.option("--reset", is_flag=True, help="Reset existing experiment")
+@click.option(
+    "--max-iterations",
+    type=int,
+    default=None,
+    help="Budget: maximum runs in this experiment segment",
+)
+@click.option(
+    "--budget-wall-clock",
+    type=float,
+    default=None,
+    help="Budget: wall-clock cap in seconds for this experiment segment",
+)
+@click.option(
+    "--budget-api-calls",
+    type=int,
+    default=None,
+    help="Budget: maximum API calls (estimated from runs when no counter is injected)",
+)
 @click.option("--cwd", "-C", type=click.Path(exists=True), default=".", help="Working directory")
-def init(name: str, metric: str, direction: str, unit: str, reset: bool, cwd: str) -> None:
+def init(
+    name: str,
+    metric: str,
+    direction: str,
+    unit: str,
+    reset: bool,
+    max_iterations: int | None,
+    budget_wall_clock: float | None,
+    budget_api_calls: int | None,
+    cwd: str,
+) -> None:
     """Initialize a new experiment."""
+    from autoresearch.budget import Budget
+
+    budget = Budget(
+        max_iterations=max_iterations,
+        max_wall_clock_seconds=budget_wall_clock,
+        max_api_calls=budget_api_calls,
+    )
     ar = AutoResearch(
         name=name,
         metric=metric,
         direction=direction,
         unit=unit,
         cwd=Path(cwd),
+        budget=budget,
     )
     ar.init(reset=reset)
     console.print(f"[green]✓[/green] Experiment '{name}' initialized (direction: {direction})")
     console.print(f"  Metric: {metric} ({unit}) — {direction} is better")
+    if budget.to_dict():
+        console.print(f"  Budget: {budget.to_dict()}")
     console.print(f"  Results: {ar.cwd / ar.RESULTS_LOG}")
 
 
@@ -71,7 +109,25 @@ def run(command: str, timeout: int, agent: str | None, as_json: bool, cwd: str) 
 
     if not as_json:
         console.print(f"[dim]Running: {command}[/dim]")
-    result = ar.run(command, timeout=timeout)
+
+    from autoresearch.budget import BudgetExhaustedError
+
+    try:
+        result = ar.run(command, timeout=timeout)
+    except BudgetExhaustedError as e:
+        # Circuit breaker: a planned stop with explicit state, never a crash.
+        payload = {
+            "status": "budget_exhausted",
+            "reason": e.reason,
+            "detail": str(e),
+            "budget": ar.budget_status(),
+        }
+        if as_json:
+            click.echo(json.dumps(payload))
+        else:
+            console.print(f"[yellow]⏹ {e}[/yellow]")
+            console.print("[dim]Budget exhausted — experiment stopped cleanly.[/dim]")
+        return
 
     if as_json:
         from autoresearch.core.metrics import parse_metric_lines

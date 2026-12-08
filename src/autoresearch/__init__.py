@@ -22,12 +22,15 @@ Usage:
 __version__ = "1.2.0"
 __author__ = "Jose Manuel Sabarís García"
 
+from autoresearch.budget import Budget, BudgetExhaustedError
 from autoresearch.core.confidence import compute_confidence, describe_confidence
 from autoresearch.core.engine import AutoResearch
 from autoresearch.core.metrics import parse_metric_lines
 
 __all__ = [
     "AutoResearch",
+    "Budget",
+    "BudgetExhaustedError",
     "compute_confidence",
     "describe_confidence",
     "parse_metric_lines",

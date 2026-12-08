@@ -5,6 +5,8 @@ from __future__ import annotations
 import fcntl
 import json
 import subprocess
+import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -15,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from autoresearch.runners import Runner
 
+from autoresearch.budget import Budget, BudgetExhaustedError
 from autoresearch.core.confidence import compute_confidence, describe_confidence
 from autoresearch.core.metrics import parse_metric_lines
 
@@ -154,6 +157,8 @@ class AutoResearch:
         files_in_scope: list[str] | None = None,
         off_limits: list[str] | None = None,
         constraints: list[str] | None = None,
+        budget: Budget | None = None,
+        api_calls_used: Callable[[], int] | None = None,
     ):
         self._cwd = Path(cwd) if cwd else Path.cwd()
         self._config = ExperimentConfig(
@@ -168,6 +173,9 @@ class AutoResearch:
         )
         self._timeout = timeout
         self._agent = agent
+        self._budget = budget
+        self._api_calls_used = api_calls_used
+        self._started_at: float | None = None
         from autoresearch.runners import SubprocessRunner
 
         self._runner: Runner = runner if runner is not None else SubprocessRunner()
@@ -183,6 +191,11 @@ class AutoResearch:
 
         # Load existing state if any
         self._load_state()
+
+        # A budget applied directly to a resumed experiment starts its wall
+        # clock now unless persisted state already carried one.
+        if self._budget is not None and self._started_at is None:
+            self._started_at = time.time()
 
     # --- Properties ---
 
@@ -230,6 +243,42 @@ class AutoResearch:
     def has_pending(self) -> bool:
         return self._pending is not None
 
+    @property
+    def budget(self) -> Budget | None:
+        return self._budget
+
+    def budget_status(self) -> dict[str, Any]:
+        """Snapshot of the budget guard state for status/CLI consumption."""
+        budget = self._budget
+        configured = budget is not None
+        elapsed: float | None = None
+        if configured and self._started_at is not None:
+            elapsed = time.time() - self._started_at
+        exhausted = False
+        exhausted_reason: str | None = None
+        if configured:
+            try:
+                self._check_budget()
+            except BudgetExhaustedError as e:
+                exhausted = True
+                exhausted_reason = e.reason
+        api_used = (
+            self._api_calls_used()
+            if self._api_calls_used
+            else self._current_run_index + (1 if self._pending else 0)
+        )
+        return {
+            "configured": configured,
+            "max_iterations": budget.max_iterations if budget else None,
+            "max_wall_clock_seconds": budget.max_wall_clock_seconds if budget else None,
+            "max_api_calls": budget.max_api_calls if budget else None,
+            "iterations_used": self._current_run_index,
+            "wall_clock_elapsed_seconds": elapsed,
+            "api_calls_used": api_used,
+            "exhausted": exhausted,
+            "exhausted_reason": exhausted_reason,
+        }
+
     # --- Core Methods ---
 
     def init(self, reset: bool = False) -> None:
@@ -249,12 +298,19 @@ class AutoResearch:
             self._confidence = None
             self._pending = None
             self._initialized = False
+            self._started_at = None
 
         if self._initialized and not reset:
             raise ValueError("Already initialized. Use reset=True to start fresh.")
 
-        # Write config entry
-        self._append_results(self._config.to_dict())
+        # Write config entry; a configured budget is persisted additively so
+        # resumed processes keep enforcing it (stateless CLI invocations).
+        entry = self._config.to_dict()
+        if self._budget is not None:
+            self._started_at = time.time()
+            entry["budget"] = self._budget.to_dict()
+            entry["started_at"] = self._started_at
+        self._append_results(entry)
         self._initialized = True
         from autoresearch.registry import register
 
@@ -288,6 +344,9 @@ class AutoResearch:
             raise RuntimeError("Not initialized. Call init() first.")
         if self._pending is not None:
             raise RuntimeError("Pending run exists. Call log() first.")
+
+        # Circuit breaker: a new run must not start once the budget is gone.
+        self._check_budget()
 
         timeout = timeout or self._timeout
         result = self._runner.execute(command, timeout=timeout, cwd=self._cwd, env=env)
@@ -475,10 +534,44 @@ class AutoResearch:
             "confidence": self._confidence,
             "has_pending": self._pending is not None,
             "initialized": self._initialized,
+            "budget": self.budget_status(),
             "last_run": self._runs[-1].to_dict() if self._runs else None,
         }
 
     # --- Internal ---
+
+    def _check_budget(self) -> None:
+        """Circuit breaker: refuse a new run when the budget is exhausted.
+
+        The guard fires before executing a run; logging the last pending
+        result stays allowed so no data is lost. Limits are checked in a
+        fixed order (iterations, wall clock, API calls) so combined budgets
+        report the first limit hit.
+        """
+        budget = self._budget
+        if budget is None:
+            return
+        if budget.max_iterations is not None and self._current_run_index >= budget.max_iterations:
+            raise BudgetExhaustedError(
+                "max_iterations",
+                f"Budget exhausted: max_iterations={budget.max_iterations} reached "
+                f"({self._current_run_index} runs in current segment).",
+            )
+        if budget.max_wall_clock_seconds is not None and self._started_at is not None:
+            elapsed = time.time() - self._started_at
+            if elapsed >= budget.max_wall_clock_seconds:
+                raise BudgetExhaustedError(
+                    "wall_clock",
+                    f"Budget exhausted: wall clock {elapsed:.0f}s >= "
+                    f"max_wall_clock_seconds={budget.max_wall_clock_seconds}.",
+                )
+        if budget.max_api_calls is not None:
+            used = self._api_calls_used() if self._api_calls_used else self._current_run_index
+            if used >= budget.max_api_calls:
+                raise BudgetExhaustedError(
+                    "api_calls",
+                    f"Budget exhausted: {used} API calls >= max_api_calls={budget.max_api_calls}.",
+                )
 
     @contextmanager
     def _locked(self):
@@ -638,6 +731,13 @@ class AutoResearch:
                         off_limits=self._config.off_limits,
                         constraints=self._config.constraints,
                     )
+                    # Budget fields are additive: entries without them keep
+                    # whatever the constructor provided.
+                    loaded_budget = Budget.from_dict(entry.get("budget"))
+                    if loaded_budget is not None:
+                        self._budget = loaded_budget
+                    if "started_at" in entry:
+                        self._started_at = entry["started_at"]
                     if self._total_runs > 0:
                         self._current_segment += 1
                     self._current_run_index = 0
